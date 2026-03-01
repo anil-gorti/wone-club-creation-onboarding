@@ -1,6 +1,6 @@
 # wone-club-creation-onboarding
 
-Self-serve onboarding flow for creating and setting up sports clubs on [WONE](https://wone.app).
+Self-serve onboarding flow for creating and setting up sports clubs on Wone
 
 ## Overview
 
