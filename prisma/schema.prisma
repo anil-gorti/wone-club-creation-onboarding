@@ -1,0 +1,231 @@
+// =============================================================================
+// WONE Multi-Club Framework — Prisma Schema
+//
+// Principle: athlete identity is global, membership is contextual.
+//
+// This schema is designed to be MERGED into the existing WONE-Dec-Sprint
+// schema, not replace it. See HANDOFF.md for integration steps.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// AUTH IDENTITY
+// Handled by Clerk. User is the anchor for everything else.
+// =============================================================================
+
+model User {
+  id        String   @id @default(cuid())
+  clerkId   String   @unique
+  email     String   @unique
+  username  String   @unique
+  firstName String
+  lastName  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  athleteProfile  AthleteProfile?
+  clubMemberships ClubMembership[]
+  raceResults     RaceResult[]
+  personalBests   PersonalBest[]
+
+  @@map("users")
+}
+
+// =============================================================================
+// ATHLETE IDENTITY
+// Portable. Belongs to the athlete, not the club.
+// Separate from User to keep auth concerns away from sports identity.
+// =============================================================================
+
+model AthleteProfile {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Sports this athlete participates in
+  // Values: "Running" | "Swimming" | "Cycling" | "Triathlon" | "Hyrox" | "Functional Fitness"
+  sports    String[]
+
+  // Location (athlete-level, not club-level)
+  city      String?
+  country   String?
+
+  // Profile content
+  bio       String?
+  avatarUrl String?
+
+  // Onboarding state — tracks where the athlete is in the WONE flow
+  // PENDING: created, not yet verified
+  // ACTIVE: at least one verified race result
+  // VERIFIED: full profile with timing platform data confirmed
+  status    AthleteStatus @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("athlete_profiles")
+}
+
+enum AthleteStatus {
+  PENDING
+  ACTIVE
+  VERIFIED
+}
+
+// =============================================================================
+// CLUB
+// The coordination unit. Athletes join clubs via ClubMembership.
+// =============================================================================
+
+model Club {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+
+  // Sports this club covers
+  sports      String[]
+
+  description String?
+  city        String?
+  country     String?
+  foundedAt   DateTime?
+
+  // Branding — stored as Supabase storage paths
+  profileImage String?
+  coverImage   String?
+
+  isPublic    Boolean  @default(true)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  memberships ClubMembership[]
+
+  @@map("clubs")
+}
+
+// =============================================================================
+// CLUB MEMBERSHIP
+// The contextual join between an athlete and a club.
+// Composite unique ensures an athlete can only be in a club once.
+// Role determines what they can do within that club context.
+// =============================================================================
+
+model ClubMembership {
+  id       String         @id @default(cuid())
+  userId   String
+  clubId   String
+  user     User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  club     Club           @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  role     MembershipRole @default(MEMBER)
+  joinedAt DateTime       @default(now())
+
+  // Composite unique: one membership per athlete per club
+  @@unique([userId, clubId])
+  @@map("club_memberships")
+}
+
+enum MembershipRole {
+  ADMIN
+  COACH
+  MEMBER
+}
+
+// =============================================================================
+// RACE RESULT
+// Belongs to the athlete. Clubs surface results via membership joins.
+// Source-tracked and confidence-scored to handle India's fragmented data.
+// =============================================================================
+
+model RaceResult {
+  id         String            @id @default(cuid())
+  userId     String
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Race identity
+  raceName   String
+  raceDate   DateTime
+  sport      String            // "Running" | "Swimming" | "Cycling" | etc.
+  distance   String            // e.g. "42.2km", "10K", "70.3"
+  edition    String?           // e.g. "2024", "Spring Edition"
+  location   String?
+
+  // Result
+  finishTime Int?              // stored in seconds for sorting/comparison
+  position   Int?              // overall finish position
+  categoryPosition Int?        // age group or category position
+
+  // Data provenance
+  // TIMING_PLATFORM: scraped from MySamay, SportsTimingSolutions, etc.
+  // STRAVA: pulled from Strava activity
+  // GMAIL: extracted from registration/result email
+  // MANUAL: user-entered, lowest confidence
+  source     ResultSource      @default(MANUAL)
+
+  // 0.0 to 1.0 — display thresholds are a UI decision
+  // 1.0 = confirmed from official timing platform
+  // 0.7+ = cross-referenced from two sources
+  // 0.4+ = single source (Strava or Gmail only)
+  // < 0.4 = manual entry, unverified
+  verificationConfidence Float @default(0.4)
+
+  // External ID for deduplication against timing platforms
+  externalId String?
+  externalSource String?       // e.g. "mysamay", "sportssolutionsindia"
+
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  // Relations
+  personalBest PersonalBest?
+
+  @@unique([userId, externalId, externalSource])
+  @@map("race_results")
+}
+
+enum ResultSource {
+  TIMING_PLATFORM
+  STRAVA
+  GMAIL
+  MANUAL
+}
+
+// =============================================================================
+// PERSONAL BEST
+// Derived from RaceResult but stored for query performance.
+// One PB per athlete per sport per distance combination.
+// =============================================================================
+
+model PersonalBest {
+  id           String      @id @default(cuid())
+  userId       String
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  sport        String      // "Running" | "Swimming" | etc.
+  distance     String      // "42.2km" | "10K" | "Half Marathon" | etc.
+
+  finishTime   Int         // in seconds
+  achievedAt   DateTime
+
+  // Optional link back to the source result
+  raceResultId String?     @unique
+  raceResult   RaceResult? @relation(fields: [raceResultId], references: [id])
+
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  // One PB per athlete per sport per distance
+  @@unique([userId, sport, distance])
+  @@map("personal_bests")
+}
